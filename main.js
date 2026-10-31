@@ -1141,12 +1141,36 @@ function validateOutputVideo(output, expectedSize) {
   }
 }
 
-function cleanVideoOutputMetadataArgs() {
-  return [
+// Container stays scrubbed (-map_metadata -1 strips encoder tags, creation
+// times, handler noise), but per-STREAM audio names are preserved: the user
+// picks tracks by name ("System sounds" / "Microphone" on DVR recordings,
+// custom names on OBS multi-track), and re-compressing a compressed file
+// must keep those labels readable. Output stream indices are assigned by
+// the ORDER of -map 0:a:N flags in audioOutputArgs, so trackIndex here is
+// the POSITION IN THE SELECTION, not the source stream id.
+function cleanVideoOutputMetadataArgs(selectedAudioTracks = [], audioTracks = []) {
+  const args = [
     '-map_metadata', '-1',
     '-map_chapters', '-1',
     '-metadata:s:v:0', 'rotate=0'
   ];
+  const labelBySourceIndex = new Map();
+  (audioTracks || []).forEach((t) => {
+    const idx = Number(t.audio_index ?? t.id);
+    if (Number.isFinite(idx) && t.label && !/^Audio \d+$/.test(t.label)) {
+      labelBySourceIndex.set(idx, t.label);
+    }
+  });
+  (selectedAudioTracks || []).forEach((sourceIndex, position) => {
+    const label = labelBySourceIndex.get(Number(sourceIndex));
+    if (label) {
+      // 'title' is what the MP4 muxer maps to the track 'name' atom
+      // (the same field NVIDIA App/OBS write); a literal 'name=' flag is
+      // silently dropped by the muxer.
+      args.push('-metadata:s:a:' + position, 'title=' + label);
+    }
+  });
+  return args;
 }
 
 function cleanupOutputArtifacts(output, passLog) {
@@ -1169,7 +1193,7 @@ function cleanupOutputArtifacts(output, passLog) {
 // placement: 'hw' runs NVDEC + scale_cuda on the GPU (no CPU frame copies);
 // 'sw' is the legacy CPU decode + CPU scale path, used as fallback when the
 // hw pipeline fails to start (unsupported codec, no CUDA device, etc).
-function gpuEncodeArgs(gpuPipeline, input, output, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, useOpus = false) {
+function gpuEncodeArgs(gpuPipeline, input, output, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, useOpus = false, audioTracks = []) {
   const encoder = gpuEncoder(codec);
   let inputArgs;
   let filter;
@@ -1211,7 +1235,7 @@ function gpuEncodeArgs(gpuPipeline, input, output, vbr, abr, vf, codec, audioMod
     '-vf', filter,
     '-c:v', encoder,
     ...gpuArgsForCodec(codec, vbr, profile),
-    ...cleanVideoOutputMetadataArgs(),
+    ...cleanVideoOutputMetadataArgs(selectedAudioTracks, audioTracks),
     '-movflags', '+faststart',
     ...audioOutputArgs(abr, audioMode, selectedAudioTracks, useOpus),
     output
@@ -1289,7 +1313,7 @@ async function probeGpuBitrate(input, vbr, vf, codec, profile, duration) {
   }
 }
 
-async function encodeGpu(input, output, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, progressContext = null, useOpus = false) {
+async function encodeGpu(input, output, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, progressContext = null, useOpus = false, audioTracks = []) {
   const encoder = gpuEncoder(codec);
   const durationForProgress = progressContext || {
     fromPercent: 10,
@@ -1303,7 +1327,7 @@ async function encodeGpu(input, output, vbr, abr, vf, codec, audioMode, profile,
   // decode passes, no pipeline steering (the pre-damage-handling behavior).
   const pipelines = ['hw', 'sw'];
   for (const pipeline of pipelines) {
-    const args = gpuEncodeArgs(pipeline, input, output, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, useOpus);
+    const args = gpuEncodeArgs(pipeline, input, output, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, useOpus, audioTracks);
     if (pipeline === 'hw') {
       sendLog(`GPU mode (${encoder}, ${codecLabel(codec)}, NVDEC + NVENC pipeline)...`);
     } else {
@@ -1327,7 +1351,7 @@ async function encodeGpu(input, output, vbr, abr, vf, codec, audioMode, profile,
   return false;
 }
 
-async function encodeCpu2Pass(input, output, vbr, abr, vf, passLog, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, progressDuration = 0, useOpus = false) {
+async function encodeCpu2Pass(input, output, vbr, abr, vf, passLog, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, progressDuration = 0, useOpus = false, audioTracks = []) {
   const nul = process.platform === 'win32' ? 'NUL' : '/dev/null';
   const encoder = cpuEncoder(codec);
   sendLog('Pass 1/2: Analysis...');
@@ -1344,7 +1368,7 @@ async function encodeCpu2Pass(input, output, vbr, abr, vf, passLog, codec, audio
     '-map', '0:v:0', '-sn', '-dn',
     ...cpuArgsForCodec(codec, vbr, passLog, 2, profile),
     '-pix_fmt', 'yuv420p',
-    ...cleanVideoOutputMetadataArgs(),
+    ...cleanVideoOutputMetadataArgs(selectedAudioTracks, audioTracks),
     '-movflags', '+faststart',
     ...audioOutputArgs(abr, audioMode, selectedAudioTracks, useOpus),
     output
@@ -1549,7 +1573,7 @@ async function compress(params) {
     sendProgress(10, 'Encoding (GPU)...');
 
     const gpuProgress = { fromPercent: 10, toPercent: 70, duration, label: 'Encoding (GPU)' };
-    let ok = await encodeGpu(input, tmpOutput, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, gpuProgress, useOpusAudio);
+    let ok = await encodeGpu(input, tmpOutput, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, gpuProgress, useOpusAudio, audioTracks);
     if (!ok) throw new Error(`GPU ${codecLabel(codec)} encoding failed. Try another codec or CPU mode.`);
 
     const maxGpuCorrections = 10;
@@ -1614,7 +1638,7 @@ async function compress(params) {
       previousBytes = curBytes;
       vbr = nextVbr;
       sendLog(`  -> GPU retry bitrate: ${vbr} kbps`);
-      ok = await encodeGpu(input, tmpOutput, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, gpuProgress, useOpusAudio);
+      ok = await encodeGpu(input, tmpOutput, vbr, abr, vf, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, gpuProgress, useOpusAudio, audioTracks);
       if (!ok) throw new Error(`GPU ${codecLabel(codec)} correction failed. Try another codec or CPU mode.`);
       sendProgress(Math.min(95, 70 + (iteration + 1) * 10));
     }
@@ -1642,7 +1666,7 @@ async function compress(params) {
   sendLog('--------------------------------------------------');
 
   sendProgress(5, 'Pass 1/2 analysis...');
-  await encodeCpu2Pass(input, tmpOutput, vbr, abr, vf, passLog, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, duration, useOpusAudio);
+  await encodeCpu2Pass(input, tmpOutput, vbr, abr, vf, passLog, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, duration, useOpusAudio, audioTracks);
   sendProgress(70);
 
   const maxCpuCorrections = 6;
@@ -1669,7 +1693,7 @@ async function compress(params) {
     vbr = fit.direction === 'under' && nextVbr <= vbr ? vbr + Math.max(25, Math.floor(vbr * 0.1)) : nextVbr;
     previousCpuBytes = curBytes;
     sendLog(`  -> CPU retry bitrate: ${vbr} kbps`);
-    await encodeCpu2Pass(input, tmpOutput, vbr, abr, vf, passLog, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, duration, useOpusAudio);
+    await encodeCpu2Pass(input, tmpOutput, vbr, abr, vf, passLog, codec, audioMode, profile, clipStart, clipDuration, selectedAudioTracks, duration, useOpusAudio, audioTracks);
     sendProgress(Math.min(95, 70 + (iteration + 1) * 10));
   }
 
