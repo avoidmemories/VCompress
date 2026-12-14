@@ -11,8 +11,8 @@ REM   build-release.bat            build both variants
 REM   build-release.bat fast       build only Fast
 REM   build-release.bat compatible build only Compatible
 REM
-REM Output: dist\VCompress-Fast-win64.zip
-REM         dist\VCompress-Compatible-win64.zip
+REM Output: dist\VCompress-Fast.zip
+REM         dist\VCompress-Compatible.zip
 REM Plus the unpacked folders dist\fast\ and dist\compatible\ for inspection.
 REM ============================================================================
 
@@ -83,11 +83,17 @@ REM    own embed misses the icon-group resource Windows wants.
 REM 4. Move the unpacked folder to its variant name and zip it
 if exist "%DIST%\%VARKEY%" rmdir /S /Q "%DIST%\%VARKEY%"
 move /Y "%DIST%\win-unpacked" "%DIST%\%VARKEY%" >nul || exit /b 1
-if exist "%DIST%\%VARNAME%-win64.zip" del /Q "%DIST%\%VARNAME%-win64.zip"
+
+REM Never ship local user state. The portable app creates this file next to
+REM VCompress.exe after the user changes defaults or Save Location; if a
+REM locally tested unpacked folder were archived, it could expose the
+REM developer's paths to everyone who downloads the release.
+if exist "%DIST%\%VARKEY%\compressor_settings.json" del /Q "%DIST%\%VARKEY%\compressor_settings.json"
+if exist "%DIST%\%VARNAME%.zip" del /Q "%DIST%\%VARNAME%.zip"
 REM Zip via the dedicated PS script: inline powershell -Command strings
 REM get mangled by the cmd/bash quoting layers around this builder.
 pushd "%APPDIR%"
-%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File make-zip.ps1 -SourceDir dist\!VARKEY! -ZipPath dist\!VARNAME!-win64.zip || (popd & exit /b 1)
+%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File make-zip.ps1 -SourceDir dist\!VARKEY! -ZipPath dist\!VARNAME!.zip || (popd & exit /b 1)
 popd
 
 echo     zip ready: see dist folder
